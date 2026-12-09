@@ -162,6 +162,25 @@ async fn handle_request(
             .await?;
             true
         }
+        rbw::protocol::Action::DecryptBlob {
+            blob,
+            entry_key,
+            org_id,
+        } => {
+            let blob = blob.clone();
+            let entry_key = entry_key.clone();
+            let org_id = org_id.clone();
+            crate::actions::decrypt_blob(
+                sock,
+                state.clone(),
+                &environment,
+                &blob,
+                entry_key.as_deref(),
+                org_id.as_deref(),
+            )
+            .await?;
+            true
+        }
         rbw::protocol::Action::Encrypt { plaintext, org_id } => {
             crate::actions::encrypt(
                 sock,

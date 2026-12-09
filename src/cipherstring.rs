@@ -19,6 +19,10 @@ pub enum CipherString {
         // ty: 4 (RSA_2048_OAEP_SHA1)
         ciphertext: Vec<u8>,
     },
+    Cose {
+        // ty: 7 (COSE_ENCRYPT0)
+        data: Vec<u8>,
+    },
 }
 
 impl CipherString {
@@ -81,6 +85,11 @@ impl CipherString {
                     .map_err(|source| Error::InvalidBase64 { source })?;
                 Ok(Self::Asymmetric { ciphertext })
             }
+            7 => {
+                let data = crate::base64::decode(contents)
+                    .map_err(|source| Error::InvalidBase64 { source })?;
+                Ok(Self::Cose { data })
+            }
             _ => {
                 if ty < 6 {
                     Err(Error::TooOldCipherStringType { ty: ty.to_string() })
@@ -97,6 +106,7 @@ impl CipherString {
         keys: &crate::locked::Keys,
         plaintext: &[u8],
     ) -> Result<Self> {
+        require_legacy_key(keys, "rbw cannot encrypt with this key type")?;
         let iv = random_iv();
 
         let cipher = cbc::Encryptor::<aes::Aes256>::new(
@@ -140,6 +150,10 @@ impl CipherString {
             cipher
                 .decrypt_padded_vec_mut::<block_padding::Pkcs7>(ciphertext)
                 .map_err(|source| Error::Decrypt { source })
+        } else if let Self::Cose { data } = self {
+            let (plaintext, _) =
+                crate::cose::decrypt(data, entry_key.unwrap_or(keys))?;
+            Ok(plaintext)
         } else {
             Err(Error::InvalidCipherString {
                 reason:
@@ -167,9 +181,17 @@ impl CipherString {
                 ciphertext,
                 mac.as_deref(),
             )?;
-            cipher
+            let len = cipher
                 .decrypt_padded_mut::<block_padding::Pkcs7>(res.data_mut())
-                .map_err(|source| Error::Decrypt { source })?;
+                .map_err(|source| Error::Decrypt { source })?
+                .len();
+            res.truncate(len);
+            Ok(res)
+        } else if let Self::Cose { data } = self {
+            let (mut plaintext, _) = crate::cose::decrypt(data, keys)?;
+            let mut res = crate::locked::Vec::new();
+            res.extend(plaintext.iter().copied());
+            plaintext.zeroize();
             Ok(res)
         } else {
             Err(Error::InvalidCipherString {
@@ -180,14 +202,32 @@ impl CipherString {
         }
     }
 
+    /// Decrypts a symmetric key, for example the user key, an item key, or
+    /// the content encryption key of a data envelope.
+    pub fn decrypt_locked_key(
+        &self,
+        keys: &crate::locked::Keys,
+    ) -> Result<crate::locked::Keys> {
+        match self {
+            Self::Symmetric { .. } => {
+                let key = self.decrypt_locked_symmetric(keys)?;
+                crate::cose::key_from_legacy_bytes(key.data())
+            }
+            Self::Cose { data } => crate::cose::decrypt_key(data, keys),
+            Self::Asymmetric { .. } => Err(Error::InvalidCipherString {
+                reason: "found an asymmetric cipherstring, expecting \
+                         symmetric"
+                    .to_string(),
+            }),
+        }
+    }
+
     pub fn decrypt_locked_asymmetric(
         &self,
         private_key: &crate::locked::PrivateKey,
     ) -> Result<crate::locked::Vec> {
         if let Self::Asymmetric { ciphertext } = self {
             let privkey_data = private_key.private_key();
-            let privkey_data =
-                pkcs7_unpad(privkey_data).ok_or(Error::Padding)?;
             let pkey = rsa::RsaPrivateKey::from_pkcs8_der(privkey_data)
                 .map_err(|source| Error::RsaPkcs8 { source })?;
             let mut bytes = pkey
@@ -212,12 +252,29 @@ impl CipherString {
     }
 }
 
+fn require_legacy_key(
+    keys: &crate::locked::Keys,
+    reason: &str,
+) -> Result<()> {
+    if keys.kind() == crate::locked::KeyKind::Aes256CbcHmac {
+        Ok(())
+    } else {
+        Err(Error::WrongKeyType {
+            reason: reason.to_string(),
+        })
+    }
+}
+
 fn decrypt_common_symmetric(
     keys: &crate::locked::Keys,
     iv: &[u8],
     ciphertext: &[u8],
     mac: Option<&[u8]>,
 ) -> Result<cbc::Decryptor<aes::Aes256>> {
+    require_legacy_key(
+        keys,
+        "a type 2 cipherstring needs an AES-256-CBC-HMAC-SHA256 key",
+    )?;
     if let Some(mac) = mac {
         let mut key =
             hmac::Hmac::<sha2::Sha256>::new_from_slice(keys.mac_key())
@@ -255,6 +312,10 @@ impl std::fmt::Display for CipherString {
                 let ciphertext = crate::base64::encode(ciphertext);
                 write!(f, "4.{ciphertext}")
             }
+            Self::Cose { data } => {
+                let data = crate::base64::encode(data);
+                write!(f, "7.{data}")
+            }
         }
     }
 }
@@ -264,52 +325,4 @@ fn random_iv() -> Vec<u8> {
     let mut rng = rand::rng();
     rng.fill_bytes(&mut iv);
     iv
-}
-
-// XXX this should ideally just be block_padding::Pkcs7::unpad, but i can't
-// figure out how to get the generic types to work out
-fn pkcs7_unpad(b: &[u8]) -> Option<&[u8]> {
-    if b.is_empty() {
-        return None;
-    }
-
-    let padding_val = b[b.len() - 1];
-    if padding_val == 0 {
-        return None;
-    }
-
-    let padding_len = usize::from(padding_val);
-    if padding_len > b.len() {
-        return None;
-    }
-
-    for c in b.iter().copied().skip(b.len() - padding_len) {
-        if c != padding_val {
-            return None;
-        }
-    }
-
-    Some(&b[..b.len() - padding_len])
-}
-
-#[test]
-fn test_pkcs7_unpad() {
-    let tests = [
-        (&[][..], None),
-        (&[0x01][..], Some(&[][..])),
-        (&[0x02, 0x02][..], Some(&[][..])),
-        (&[0x03, 0x03, 0x03][..], Some(&[][..])),
-        (&[0x69, 0x01][..], Some(&[0x69][..])),
-        (&[0x69, 0x02, 0x02][..], Some(&[0x69][..])),
-        (&[0x69, 0x03, 0x03, 0x03][..], Some(&[0x69][..])),
-        (&[0x02][..], None),
-        (&[0x03][..], None),
-        (&[0x69, 0x69, 0x03, 0x03][..], None),
-        (&[0x00][..], None),
-        (&[0x02, 0x00][..], None),
-    ];
-    for (input, expected) in tests {
-        let got = pkcs7_unpad(input);
-        assert_eq!(got, expected);
-    }
 }

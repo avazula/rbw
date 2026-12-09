@@ -19,12 +19,125 @@ pub struct Entry {
     pub history: Vec<HistoryEntry>,
     pub key: Option<String>,
     pub master_password_reprompt: crate::api::CipherRepromptType,
+    /// The encrypted item data of an item in the new cipher format. For such
+    /// an item, `name` is empty and `data` is a placeholder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob: Option<String>,
 }
+
+/// The item key of an entry that `Entry::with_item_blob` makes.
+///
+/// The values of such an entry are plaintext, so the client does not send
+/// them to the agent for decryption. This value is not a valid cipherstring,
+/// and the sync ignores an item with this key.
+pub const PLAINTEXT_ENTRY_KEY: &str = "rbw-plaintext-entry";
 
 impl Entry {
     pub fn master_password_reprompt(&self) -> bool {
         self.master_password_reprompt != crate::api::CipherRepromptType::None
     }
+
+    /// Returns a copy of this entry with the decrypted item data in place of
+    /// the encrypted values. Keep the result in memory only: never save it
+    /// to the local database.
+    #[must_use]
+    pub fn with_item_blob(&self, item: crate::cose::ItemBlob) -> Self {
+        use crate::cose::ItemTypeData;
+
+        let data = match item.type_data {
+            ItemTypeData::Login(login) => EntryData::Login {
+                username: login.username,
+                password: login.password,
+                totp: login.totp,
+                uris: login
+                    .uris
+                    .into_iter()
+                    .filter_map(|uri| {
+                        uri.uri.map(|s| Uri {
+                            uri: s,
+                            match_type: uri
+                                .match_type
+                                .and_then(enum_from_number),
+                        })
+                    })
+                    .collect(),
+            },
+            ItemTypeData::Card(card) => EntryData::Card {
+                cardholder_name: card.cardholder_name,
+                number: card.number,
+                brand: card.brand,
+                exp_month: card.exp_month,
+                exp_year: card.exp_year,
+                code: card.code,
+            },
+            ItemTypeData::Identity(identity) => EntryData::Identity {
+                title: identity.title,
+                first_name: identity.first_name,
+                middle_name: identity.middle_name,
+                last_name: identity.last_name,
+                address1: identity.address1,
+                address2: identity.address2,
+                address3: identity.address3,
+                city: identity.city,
+                state: identity.state,
+                postal_code: identity.postal_code,
+                country: identity.country,
+                phone: identity.phone,
+                email: identity.email,
+                ssn: identity.ssn,
+                license_number: identity.license_number,
+                passport_number: identity.passport_number,
+                username: identity.username,
+            },
+            ItemTypeData::SshKey(ssh_key) => EntryData::SshKey {
+                private_key: ssh_key.private_key,
+                public_key: ssh_key.public_key,
+                fingerprint: ssh_key.fingerprint,
+            },
+            ItemTypeData::SecureNote(_) | ItemTypeData::Other => {
+                EntryData::SecureNote
+            }
+        };
+        let fields = item
+            .fields
+            .into_iter()
+            .map(|field| Field {
+                ty: field.ty.and_then(enum_from_number),
+                name: field.name,
+                value: field.value,
+                linked_id: field.linked_id.and_then(enum_from_number),
+            })
+            .collect();
+        let history = item
+            .password_history
+            .into_iter()
+            .map(|history_entry| HistoryEntry {
+                last_used_date: history_entry.last_used_date,
+                password: history_entry.password,
+            })
+            .collect();
+
+        Self {
+            id: self.id.clone(),
+            org_id: self.org_id.clone(),
+            folder: self.folder.clone(),
+            folder_id: self.folder_id.clone(),
+            name: item.name,
+            data,
+            fields,
+            notes: item.notes,
+            history,
+            key: Some(PLAINTEXT_ENTRY_KEY.to_string()),
+            master_password_reprompt: self.master_password_reprompt,
+            blob: None,
+        }
+    }
+}
+
+// Converts a number to one of the numeric enums of the API, and returns None
+// for an unknown value.
+fn enum_from_number<T: serde::de::DeserializeOwned>(n: u16) -> Option<T> {
+    serde_json::from_value(serde_json::Value::from(n)).ok()
 }
 
 #[derive(serde::Serialize, Debug, Clone, Eq, PartialEq)]
@@ -312,5 +425,71 @@ impl Db {
             || self.iterations.is_none()
             || self.kdf.is_none()
             || self.protected_key.is_none()
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn with_item_blob_makes_a_plaintext_entry() {
+        let entry = Entry {
+            id: "id".to_string(),
+            org_id: None,
+            folder: Some("encrypted folder".to_string()),
+            folder_id: Some("folder id".to_string()),
+            name: String::new(),
+            data: EntryData::SecureNote,
+            fields: vec![],
+            notes: None,
+            history: vec![],
+            key: Some("7.encrypted item key".to_string()),
+            master_password_reprompt:
+                crate::api::CipherRepromptType::Password,
+            blob: Some("encrypted item data".to_string()),
+        };
+        let item: crate::cose::ItemBlob = serde_json::from_str(
+            r#"{
+                "name": "Login item",
+                "notes": "Some notes",
+                "typeData": {
+                    "type": "login",
+                    "username": "user",
+                    "password": "hunter2",
+                    "uris": [{"uri": "https://example.com", "match": 3}]
+                },
+                "fields": [{"name": "token", "value": "s3cr3t", "type": 1}],
+                "passwordHistory": [
+                    {"password": "old", "lastUsedDate": "2026-11-01T10:00:00Z"}
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let plaintext = entry.with_item_blob(item);
+        assert_eq!(plaintext.name, "Login item");
+        assert_eq!(plaintext.notes.as_deref(), Some("Some notes"));
+        assert_eq!(plaintext.key.as_deref(), Some(PLAINTEXT_ENTRY_KEY));
+        assert_eq!(plaintext.folder, entry.folder);
+        assert_eq!(plaintext.blob, None);
+        assert!(plaintext.master_password_reprompt());
+        assert_eq!(
+            plaintext.data,
+            EntryData::Login {
+                username: Some("user".to_string()),
+                password: Some("hunter2".to_string()),
+                totp: None,
+                uris: vec![Uri {
+                    uri: "https://example.com".to_string(),
+                    match_type: Some(crate::api::UriMatchType::Exact),
+                }],
+            }
+        );
+        assert_eq!(
+            plaintext.fields[0].ty,
+            Some(crate::api::FieldType::Hidden)
+        );
+        assert_eq!(plaintext.history[0].password, "old");
     }
 }

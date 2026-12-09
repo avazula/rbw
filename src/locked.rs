@@ -92,22 +92,71 @@ impl Password {
     }
 }
 
+/// The algorithm of a symmetric key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyKind {
+    /// A 64-byte key: a 32-byte AES-256-CBC key and a 32-byte HMAC-SHA256
+    /// key.
+    Aes256CbcHmac,
+    /// A 32-byte XChaCha20-Poly1305 key from a COSE key.
+    XChaCha20Poly1305,
+    /// A 32-byte XAES-256-GCM key from a COSE key.
+    XAes256Gcm,
+    /// A 32-byte AES-256-GCM key from a COSE key.
+    Aes256Gcm,
+}
+
 #[derive(Clone)]
 pub struct Keys {
     keys: Vec,
+    kind: KeyKind,
+    key_id: Option<std::vec::Vec<u8>>,
 }
 
 impl Keys {
+    /// Makes an AES-256-CBC-HMAC-SHA256 key from 64 bytes.
     pub fn new(keys: Vec) -> Self {
-        Self { keys }
+        Self {
+            keys,
+            kind: KeyKind::Aes256CbcHmac,
+            key_id: None,
+        }
     }
 
+    /// Makes a key from the 32 key bytes of a COSE key.
+    pub fn new_cose(
+        key: Vec,
+        kind: KeyKind,
+        key_id: std::vec::Vec<u8>,
+    ) -> Self {
+        Self {
+            keys: key,
+            kind,
+            key_id: Some(key_id),
+        }
+    }
+
+    pub fn kind(&self) -> KeyKind {
+        self.kind
+    }
+
+    /// The COSE key ID. A legacy AES-256-CBC-HMAC-SHA256 key has no key ID.
+    pub fn key_id(&self) -> Option<&[u8]> {
+        self.key_id.as_deref()
+    }
+
+    /// The AES-256-CBC key of a legacy key, or the full key of a COSE key.
     pub fn enc_key(&self) -> &[u8] {
         &self.keys.data()[0..32]
     }
 
+    /// The HMAC-SHA256 key of a legacy key. A COSE key has no MAC key.
     pub fn mac_key(&self) -> &[u8] {
-        &self.keys.data()[32..64]
+        if self.kind == KeyKind::Aes256CbcHmac {
+            &self.keys.data()[32..64]
+        } else {
+            &[]
+        }
     }
 }
 

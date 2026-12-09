@@ -183,6 +183,13 @@ pub enum Action {
         plaintext: String,
         org_id: Option<String>,
     },
+    /// Decrypts the item data of an item in the new cipher format. The
+    /// response is a `Decrypt` response with `cose::ItemBlob` as JSON.
+    DecryptBlob {
+        blob: String,
+        entry_key: Option<String>,
+        org_id: Option<String>,
+    },
     ClipboardStore {
         text: String,
     },

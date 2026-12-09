@@ -86,6 +86,18 @@ pub enum Error {
     #[error("invalid mac")]
     InvalidMac,
 
+    #[error("failed to decrypt: the authentication tag is not valid")]
+    AeadDecrypt,
+
+    #[error("invalid COSE object: {reason}")]
+    InvalidCose { reason: String },
+
+    #[error("invalid encrypted item data: {reason}")]
+    InvalidCipherBlob { reason: String },
+
+    #[error("wrong key type: {reason}")]
+    WrongKeyType { reason: String },
+
     #[error("invalid two factor provider type: {ty}")]
     InvalidTwoFactorProvider { ty: String },
 

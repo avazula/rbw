@@ -1771,6 +1771,11 @@ pub fn edit(
     let (entry, decrypted) =
         find_entry(&db, name, username, folder, ignore_case)
             .with_context(|| format!("couldn't find entry for '{desc}'"))?;
+    if entry.blob.is_some() {
+        return Err(anyhow::anyhow!(
+            "rbw cannot edit entries in the new Bitwarden cipher format"
+        ));
+    }
 
     let (data, fields, notes, history) = match &decrypted.data {
         DecryptedData::Login { password, .. } => {
@@ -2122,10 +2127,27 @@ fn decrypt_field(
     }
 }
 
+// Returns the entry with its item data decrypted, if the entry is in the new
+// cipher format. Never save the result to the local database.
+fn expand_entry(
+    entry: &rbw::db::Entry,
+) -> anyhow::Result<std::borrow::Cow<'_, rbw::db::Entry>> {
+    let Some(blob) = &entry.blob else {
+        return Ok(std::borrow::Cow::Borrowed(entry));
+    };
+    let item = crate::actions::decrypt_blob(
+        blob,
+        entry.key.as_deref(),
+        entry.org_id.as_deref(),
+    )?;
+    Ok(std::borrow::Cow::Owned(entry.with_item_blob(item)))
+}
+
 fn decrypt_list_cipher(
     entry: &rbw::db::Entry,
     fields: &[ListField],
 ) -> anyhow::Result<DecryptedListCipher> {
+    let entry = &*expand_entry(entry)?;
     let id = entry.id.clone();
     let name = if fields.contains(&ListField::Name) {
         Some(crate::actions::decrypt(
@@ -2203,6 +2225,7 @@ fn decrypt_list_cipher(
 fn decrypt_search_cipher(
     entry: &rbw::db::Entry,
 ) -> anyhow::Result<DecryptedSearchCipher> {
+    let entry = &*expand_entry(entry)?;
     let id = entry.id.clone();
     let name = crate::actions::decrypt(
         &entry.name,
@@ -2298,6 +2321,7 @@ fn decrypt_search_cipher(
 }
 
 fn decrypt_cipher(entry: &rbw::db::Entry) -> anyhow::Result<DecryptedCipher> {
+    let entry = &*expand_entry(entry)?;
     // folder name should always be decrypted with the local key because
     // folders are local to a specific user's vault, not the organization
     let folder = entry
@@ -4157,6 +4181,7 @@ mod test {
                 history: vec![],
                 key: None,
                 master_password_reprompt: rbw::api::CipherRepromptType::None,
+                blob: None,
             },
             DecryptedSearchCipher {
                 id: id.to_string(),

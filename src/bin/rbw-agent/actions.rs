@@ -555,6 +555,37 @@ async fn decrypt_cipher(
     entry_key: Option<&str>,
     org_id: Option<&str>,
 ) -> anyhow::Result<String> {
+    decrypt_secret(
+        state,
+        environment,
+        Secret::CipherString(cipherstring),
+        entry_key,
+        org_id,
+    )
+    .await
+}
+
+enum Secret<'a> {
+    CipherString(&'a str),
+    // The item data of an item in the new cipher format.
+    Blob(&'a str),
+}
+
+impl Secret<'_> {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::CipherString(s) | Self::Blob(s) => s,
+        }
+    }
+}
+
+async fn decrypt_secret(
+    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    environment: &rbw::protocol::Environment,
+    secret: Secret<'_>,
+    entry_key: Option<&str>,
+    org_id: Option<&str>,
+) -> anyhow::Result<String> {
     let mut state = state.lock().await;
     if !state.master_password_reprompt_initialized() {
         let db = load_db().await?;
@@ -569,17 +600,17 @@ async fn decrypt_cipher(
         let key_cipherstring =
             rbw::cipherstring::CipherString::new(entry_key)
                 .context("failed to parse individual item encryption key")?;
-        Some(rbw::locked::Keys::new(
-            key_cipherstring.decrypt_locked_symmetric(keys).context(
+        Some(
+            key_cipherstring.decrypt_locked_key(keys).context(
                 "failed to decrypt individual item encryption key",
             )?,
-        ))
+        )
     } else {
         None
     };
 
     let mut sha256 = sha2::Sha256::new();
-    sha256.update(cipherstring);
+    sha256.update(secret.as_str());
     let master_password_reprompt: [u8; 32] = sha256.finalize().into();
     if state
         .master_password_reprompt
@@ -660,14 +691,28 @@ async fn decrypt_cipher(
         }
     }
 
-    let cipherstring = rbw::cipherstring::CipherString::new(cipherstring)
-        .context("failed to parse encrypted secret")?;
-    let plaintext = String::from_utf8(
-        cipherstring
-            .decrypt_symmetric(keys, entry_key.as_ref())
-            .context("failed to decrypt encrypted secret")?,
-    )
-    .context("failed to parse decrypted secret")?;
+    let plaintext = match secret {
+        Secret::CipherString(cipherstring) => {
+            let cipherstring =
+                rbw::cipherstring::CipherString::new(cipherstring)
+                    .context("failed to parse encrypted secret")?;
+            String::from_utf8(
+                cipherstring
+                    .decrypt_symmetric(keys, entry_key.as_ref())
+                    .context("failed to decrypt encrypted secret")?,
+            )
+            .context("failed to parse decrypted secret")?
+        }
+        Secret::Blob(blob) => {
+            let item = rbw::cose::open_cipher_blob(
+                blob,
+                entry_key.as_ref().unwrap_or(keys),
+            )
+            .context("failed to decrypt item data")?;
+            serde_json::to_string(&item)
+                .context("failed to serialize item data")?
+        }
+    };
 
     Ok(plaintext)
 }
@@ -683,6 +728,27 @@ pub async fn decrypt(
     let plaintext =
         decrypt_cipher(state, environment, cipherstring, entry_key, org_id)
             .await?;
+    respond_decrypt(sock, plaintext).await?;
+
+    Ok(())
+}
+
+pub async fn decrypt_blob(
+    sock: &mut crate::sock::Sock,
+    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    environment: &rbw::protocol::Environment,
+    blob: &str,
+    entry_key: Option<&str>,
+    org_id: Option<&str>,
+) -> anyhow::Result<()> {
+    let plaintext = decrypt_secret(
+        state,
+        environment,
+        Secret::Blob(blob),
+        entry_key,
+        org_id,
+    )
+    .await?;
     respond_decrypt(sock, plaintext).await?;
 
     Ok(())

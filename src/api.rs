@@ -404,11 +404,15 @@ struct SyncResCipher {
     folder_id: Option<String>,
     #[serde(rename = "OrganizationId", alias = "organizationId")]
     organization_id: Option<String>,
-    // The new cipher format of the official clients sets the name to null and puts all the item data in an encrypted blob in the data field.
-    // rbw does not decrypt this blob.
+    // The new cipher format of the official clients sets the name to null
+    // and puts all the item data in an encrypted blob in the data field.
     // See: https://github.com/doy/rbw/issues/401
     #[serde(rename = "Name", alias = "name")]
     name: Option<String>,
+    // A JSON value and not a string, because older servers can send an
+    // object in this field.
+    #[serde(rename = "Data", alias = "data", default)]
+    data: Option<serde_json::Value>,
     #[serde(rename = "Login", alias = "login")]
     login: Option<CipherLogin>,
     #[serde(rename = "Card", alias = "card")]
@@ -441,12 +445,22 @@ impl SyncResCipher {
         if self.deleted_date.is_some() {
             return None;
         }
-        let Some(name) = self.name.clone() else {
-            log::warn!(
-                "skipping entry {}: its data uses a cipher format that rbw does not support",
-                self.id
-            );
+        if self.key.as_deref() == Some(crate::db::PLAINTEXT_ENTRY_KEY) {
+            log::warn!("skipping entry {}: its key is not valid", self.id);
             return None;
+        }
+        let (name, blob) = match (&self.name, &self.data) {
+            (Some(name), _) => (name.clone(), None),
+            (None, Some(serde_json::Value::String(blob))) => {
+                (String::new(), Some(blob.clone()))
+            }
+            (None, _) => {
+                log::warn!(
+                    "skipping entry {}: it has no name and no item data",
+                    self.id
+                );
+                return None;
+            }
         };
         let history =
             self.password_history
@@ -535,6 +549,10 @@ impl SyncResCipher {
                 public_key: ssh_key.public_key.clone(),
                 fingerprint: ssh_key.fingerprint.clone(),
             }
+        } else if blob.is_some() {
+            // The client replaces this placeholder with the decrypted item
+            // data.
+            crate::db::EntryData::SecureNote
         } else {
             return None;
         };
@@ -561,6 +579,7 @@ impl SyncResCipher {
             history,
             key: self.key.clone(),
             master_password_reprompt: self.reprompt,
+            blob,
         })
     }
 }
@@ -1786,23 +1805,37 @@ fn classify_login_error(error_res: &ConnectErrorRes, code: u16) -> Error {
 mod test {
     use super::*;
 
-    #[test]
-    fn cipher_without_name_is_skipped() {
-        let cipher: SyncResCipher = serde_json::from_str(
-            r#"{
+    fn cipher(name: &str, data: &str) -> SyncResCipher {
+        serde_json::from_str(&format!(
+            r#"{{
                 "id": "00000000-0000-0000-0000-000000000000",
                 "folderId": null,
                 "organizationId": null,
-                "name": null,
+                "name": {name},
                 "notes": null,
                 "type": 1,
                 "reprompt": 0,
                 "deletedDate": null,
                 "key": "2.AAAA|BBBB|CCCC",
-                "data": "{\"format_version\":1}"
-            }"#,
-        )
-        .unwrap();
-        assert!(cipher.to_entry(&[]).is_none());
+                "data": {data}
+            }}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn cipher_with_item_data_keeps_the_data() {
+        let entry = cipher("null", r#""{\"format_version\":1}""#)
+            .to_entry(&[])
+            .unwrap();
+        assert_eq!(entry.name, "");
+        assert_eq!(entry.blob.as_deref(), Some(r#"{"format_version":1}"#));
+        assert_eq!(entry.data, crate::db::EntryData::SecureNote);
+    }
+
+    #[test]
+    fn cipher_without_name_or_item_data_is_skipped() {
+        assert!(cipher("null", "null").to_entry(&[]).is_none());
+        assert!(cipher("null", r#"{"name": "x"}"#).to_entry(&[]).is_none());
     }
 }

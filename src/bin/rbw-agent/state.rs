@@ -96,6 +96,10 @@ impl State {
                 continue;
             }
 
+            // The item data of the new cipher format contains all the
+            // secrets of the item.
+            insert(entry.blob.as_deref());
+
             match &entry.data {
                 rbw::db::EntryData::Login { password, totp, .. } => {
                     insert(password.as_deref());

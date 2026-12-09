@@ -85,6 +85,11 @@ pub fn decrypt(
     entry_key: Option<&str>,
     org_id: Option<&str>,
 ) -> anyhow::Result<String> {
+    // The values of an entry from `Entry::with_item_blob` are plaintext.
+    if entry_key == Some(rbw::db::PLAINTEXT_ENTRY_KEY) {
+        return Ok(cipherstring.to_string());
+    }
+
     let mut sock = connect()?;
     sock.send(&rbw::protocol::Request::new(
         get_environment(),
@@ -98,6 +103,35 @@ pub fn decrypt(
     let res = sock.recv()?;
     match res {
         rbw::protocol::Response::Decrypt { plaintext } => Ok(plaintext),
+        rbw::protocol::Response::Error { error } => {
+            Err(anyhow::anyhow!("failed to decrypt: {error}"))
+        }
+        _ => Err(anyhow::anyhow!("unexpected message: {res:?}")),
+    }
+}
+
+pub fn decrypt_blob(
+    blob: &str,
+    entry_key: Option<&str>,
+    org_id: Option<&str>,
+) -> anyhow::Result<rbw::cose::ItemBlob> {
+    let mut sock = connect()?;
+    sock.send(&rbw::protocol::Request::new(
+        get_environment(),
+        rbw::protocol::Action::DecryptBlob {
+            blob: blob.to_string(),
+            entry_key: entry_key.map(std::string::ToString::to_string),
+            org_id: org_id.map(std::string::ToString::to_string),
+        },
+    ))?;
+
+    let res = sock.recv()?;
+    match res {
+        rbw::protocol::Response::Decrypt { plaintext } => {
+            serde_json::from_str(&plaintext).map_err(|e| {
+                anyhow::anyhow!("failed to parse item data: {e}")
+            })
+        }
         rbw::protocol::Response::Error { error } => {
             Err(anyhow::anyhow!("failed to decrypt: {error}"))
         }
