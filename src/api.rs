@@ -404,8 +404,11 @@ struct SyncResCipher {
     folder_id: Option<String>,
     #[serde(rename = "OrganizationId", alias = "organizationId")]
     organization_id: Option<String>,
+    // The new cipher format of the official clients sets the name to null and puts all the item data in an encrypted blob in the data field.
+    // rbw does not decrypt this blob.
+    // See: https://github.com/doy/rbw/issues/401
     #[serde(rename = "Name", alias = "name")]
-    name: String,
+    name: Option<String>,
     #[serde(rename = "Login", alias = "login")]
     login: Option<CipherLogin>,
     #[serde(rename = "Card", alias = "card")]
@@ -438,6 +441,13 @@ impl SyncResCipher {
         if self.deleted_date.is_some() {
             return None;
         }
+        let Some(name) = self.name.clone() else {
+            log::warn!(
+                "skipping entry {}: its data uses a cipher format that rbw does not support",
+                self.id
+            );
+            return None;
+        };
         let history =
             self.password_history
                 .as_ref()
@@ -544,7 +554,7 @@ impl SyncResCipher {
             org_id: self.organization_id.clone(),
             folder,
             folder_id: folder_id.map(std::string::ToString::to_string),
-            name: self.name.clone(),
+            name,
             data,
             fields,
             notes: self.notes.clone(),
@@ -1770,4 +1780,29 @@ fn classify_login_error(error_res: &ConnectErrorRes, code: u16) -> Error {
 
     log::warn!("unexpected error received during login: {error_res:?}");
     Error::RequestFailed { status: code }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn cipher_without_name_is_skipped() {
+        let cipher: SyncResCipher = serde_json::from_str(
+            r#"{
+                "id": "00000000-0000-0000-0000-000000000000",
+                "folderId": null,
+                "organizationId": null,
+                "name": null,
+                "notes": null,
+                "type": 1,
+                "reprompt": 0,
+                "deletedDate": null,
+                "key": "2.AAAA|BBBB|CCCC",
+                "data": "{\"format_version\":1}"
+            }"#,
+        )
+        .unwrap();
+        assert!(cipher.to_entry(&[]).is_none());
+    }
 }
