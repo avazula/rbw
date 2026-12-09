@@ -1159,7 +1159,7 @@ impl Client {
             .get(self.api_url("/sync"))
             .header("Authorization", format!("Bearer {access_token}"))
             // This is necessary for vaultwarden to include the ssh keys in the response
-            .header("Bitwarden-Client-Version", "2024.12.0")
+            .header("Bitwarden-Client-Version", "2026.11.0")
             .send()
             .await
             .map_err(|source| Error::Reqwest { source })?;
