@@ -813,6 +813,11 @@ struct FoldersPostReq {
 // https://github.com/bitwarden/server/blob/main/src/Core/Enums/BitwardenClient.cs
 const BITWARDEN_CLIENT: &str = "cli";
 
+// Used for the Bitwarden-Client-Version header.
+// The official servers reject an old client version with invalid_client_version.
+// rbw sends a current official client version, not its own version.
+const BITWARDEN_CLIENT_VERSION: &str = "2026.11.1";
+
 // DeviceType.LinuxDesktop, as per Bitwarden API device types.
 const DEVICE_TYPE: u8 = 8;
 
@@ -848,7 +853,7 @@ impl Client {
         );
         default_headers.insert(
             "Bitwarden-Client-Version",
-            axum::http::HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
+            axum::http::HeaderValue::from_static(BITWARDEN_CLIENT_VERSION),
         );
         default_headers.append(
             "Device-Type",
@@ -1159,7 +1164,7 @@ impl Client {
             .get(self.api_url("/sync"))
             .header("Authorization", format!("Bearer {access_token}"))
             // This is necessary for vaultwarden to include the ssh keys in the response
-            .header("Bitwarden-Client-Version", "2026.11.0")
+            .header("Bitwarden-Client-Version", BITWARDEN_CLIENT_VERSION)
             .send()
             .await
             .map_err(|source| Error::Reqwest { source })?;
